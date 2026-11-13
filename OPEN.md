@@ -10,6 +10,31 @@ against CLAUDE.md; measure before and after with impulses
 
 ## Known issues (measured, not fixed)
 
+### A whisper at the ear: no louder inside 30 cm (Nov 13)
+The Godot hall has someone seated behind the back row, whispering (35 dB
+at 1 m; `level.gd _whisperer`, `sounds.gd` "whisper") while the presenter
+talks (65 dB at 1 m). Headless (`examples/whisper_near`: the web town's
+hall, v6.6, the ears coming up to the mouth from 5 m, mid band): the
+presenter's field is 59.7 dB SPL anywhere near her; the whisper's direct
+sound follows 1/d to 45.5 dB at 0.3 m and stays there — a free field's
+49.0 / 55.0 / 61.0 dB at 0.2 / 0.1 / 0.05 m — so it sits 13.8 dB under
+the voice however close the ears come, where a real one comes level with
+it at ~6 cm. `MIN_DIST` (0.3 m: "a source on a wall is not infinite")
+holds every path's 1/d, the direct sound's too (`Tracer::prepare`,
+`exact_taps`). And the ears are one point with far-field HRIRs: a source
+10 cm from one ear is a head further from the other — neither that level
+difference nor the head's shadow up close is there. `omg_dsp::near` plays
+V's whisper at one ear past all of it (no room, after the ear stage): a
+second model beside the simulation. What would fix it: the direct path's
+1/d down to the head itself, each ear's own distance and the head's shadow
+for a source inside ~1 m (a rigid sphere: Duda & Martens 1998), then V's
+whisper an ordinary source and `near.rs` gone. The player's own sources
+come up with it (the lips, 11 cm from the ears: +8.7 dB) — their levels
+set again by ear. In the presenter's pauses the whisper is heard across
+the hall (its field 32 dB SPL 5 m off: the room rings 4.8 s with its
+curtains up, and the ear opens in the quiet) — a live empty room does
+carry a whisper; not a fault of its own.
+
 ### What the tour still flags (Oct 31 morning)
 The tour with portals on (`docs/runs/2026-10-31/portals-on/`): the club's
 bursts are gone — nothing unexplained rises more than 23 dB (46.8 the

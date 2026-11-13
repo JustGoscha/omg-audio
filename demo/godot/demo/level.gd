@@ -56,6 +56,17 @@ const WIN_H := 1.4
 const CLUB_SPEAKERS := [Vector2(27.5, 27.5), Vector2(34.5, 27.5), Vector2(27.5, 36.5), Vector2(34.5, 36.5)]
 # The garden fountain beside the belfry path (walkthrough FOUNTAIN).
 const FOUNTAIN := Vector2(14.2, 199.0)
+# Someone in the Great Hall whispering through the seminar: seated on a
+# chair of their own behind the back row, facing the presenter (east).
+# The middle of their footprint — back to knees — on the floor (plan).
+const WHISPERER := Vector2(2.2, 22.0)
+# Seated: shoulders wide, back to knees, shoulder height (a 1.72 m person
+# on a 0.45 m seat).
+const SEATED := Vector3(0.46, 0.6, 1.03)
+# Their mouth: 5 cm before the face (the head sits over the torso, 0.19 m
+# behind the footprint's middle, its face 0.11 m on), 0.12 m over the
+# shoulders — as the standing people's (walkthrough `Piece::mouth`).
+const WHISPER_MOUTH := Vector3(2.17, 22.0, 1.15)
 
 static func room_at(x: float, y: float, z: float) -> Array:
 	for r in ROOMS:
@@ -92,6 +103,7 @@ func build() -> void:
 	_square_props()
 	_furniture()
 	_props()
+	_whisperer()
 	_windows()
 	_doors()
 	_curtains()
@@ -1198,6 +1210,34 @@ func _piece(it: Dictionary) -> void:
 			_part(node, -hx + 0.04, -hy + 0.02, 0.84, hx - 0.04, hy - 0.02, h, shirt)
 			_part(node, -hx, -0.06, 0.86, -hx + 0.04, 0.06, h - 0.02, shirt)
 			_part(node, hx - 0.04, -0.06, 0.86, hx, 0.06, h - 0.02, shirt)
+		"person_seated":
+			# a blocky person sitting, to the shoulders, front +y: shins,
+			# thighs, the torso at the back of the footprint, arms with the
+			# forearms on the thighs (the head is its own piece) — and the
+			# chair under them, its look only (legs and backs are no
+			# acoustic geometry on any piece)
+			var shirts := [Color(0.55, 0.18, 0.2), Color(0.2, 0.32, 0.55), Color(0.25, 0.45, 0.3), Color(0.5, 0.42, 0.2)]
+			var shirt := DemoMats.plain(shirts[_who(mn) % shirts.size()], 0.9)
+			var cloth := DemoMats.plain(Color(0.12, 0.12, 0.15), 0.9)
+			var seat := 0.45
+			for s: float in [-1.0, 1.0]:
+				# a leg: the shin down from the knee, the thigh along the seat
+				var x0 := minf(s * 0.03, s * (hx - 0.06))
+				var x1 := maxf(s * 0.03, s * (hx - 0.06))
+				_part(node, x0, hy - 0.12, 0.0, x1, hy, seat + 0.02, cloth)
+				_part(node, x0, -hy + 0.2, seat, x1, hy, seat + 0.14, cloth)
+				# an arm: down beside the torso, the forearm on the thigh
+				var a0 := minf(s * (hx - 0.04), s * hx)
+				var a1 := maxf(s * (hx - 0.04), s * hx)
+				_part(node, a0, -hy + 0.05, seat + 0.2, a1, -hy + 0.22, h - 0.02, shirt)
+				var f0 := minf(s * (hx - 0.11), s * hx)
+				var f1 := maxf(s * (hx - 0.11), s * hx)
+				_part(node, f0, -hy + 0.22, seat + 0.14, f1, hy - 0.1, seat + 0.2, shirt)
+			_part(node, -hx + 0.04, -hy, seat, hx - 0.04, -hy + 0.22, h, shirt)
+			_part(decor, -0.22, -hy - 0.02, seat - 0.04, 0.22, -hy + 0.42, seat, wood, false)
+			_part(decor, -0.22, -hy - 0.06, seat, 0.22, -hy - 0.02, seat + 0.43, wood, false)
+			for c in [[-0.22, -hy - 0.06], [0.18, -hy - 0.06], [-0.22, -hy + 0.38], [0.18, -hy + 0.38]]:
+				_part(decor, c[0], c[1], 0.0, c[0] + 0.04, c[1] + 0.04, seat - 0.04, wood, false)
 		"head":
 			# neck, head, hair, a mouth on its front (+y)
 			var skins := [Color(0.86, 0.69, 0.56), Color(0.62, 0.45, 0.33), Color(0.42, 0.3, 0.22)]
@@ -1274,6 +1314,22 @@ func _props() -> void:
 		o.shadow_enabled = l[4]
 		root.add_child(o)
 		geo.B(DemoMats.glow(l[1], 3.0), "", false, false, "lamp shades (light)").box(p.x - 0.15, p.y - 0.15, p.z + 0.1, p.x + 0.15, p.y + 0.15, p.z + 0.18)
+
+# The whisperer (`WHISPERER`): a seated body and the head on its
+# shoulders, both "body" as the layout's people are. Their whisper is
+# sounds.gd's "whisper" source at `WHISPER_MOUTH`. (Godot only so far: the
+# shared layout and the web town don't have them.)
+func _whisperer() -> void:
+	var c := WHISPERER
+	var yaw := deg_to_rad(270.0) # facing east: the piece's front (+y) turned to +x
+	_piece({"kind": "person_seated", "acoustic": "body", "yaw": yaw,
+		"min": Vector3(c.x - SEATED.x * 0.5, c.y - SEATED.y * 0.5, 0.0),
+		"max": Vector3(c.x + SEATED.x * 0.5, c.y + SEATED.y * 0.5, SEATED.z)})
+	# the head over the torso, at the back of the footprint (walkthrough
+	# HEAD: 0.18 wide, 0.22 deep, 0.28 high)
+	var hc := Vector2(c.x - 0.19, c.y)
+	_piece({"kind": "head", "acoustic": "body", "yaw": yaw,
+		"min": Vector3(hc.x - 0.09, hc.y - 0.11, SEATED.z), "max": Vector3(hc.x + 0.09, hc.y + 0.11, SEATED.z + 0.28)})
 
 # The Great Hall (the seminar room): wall sconces throwing cones of
 # light up the walls onto the ceiling, a small lamp on every table (from

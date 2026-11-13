@@ -184,7 +184,7 @@ func _mixer(v: VBoxContainer) -> void:
 			club.append(src[k])
 	for ch in [["music", [src["music"]]], ["voice", [src["voice"]]], ["club", club], ["flute", [src["flute"]]],
 			["radio", [src["radio"]]], ["owls", [src["owl·cathedral"], src["owl·house"]]], ["bells", [src["bells"]]],
-			["fountain", [src["fountain"]]], ["stage", [src["stage"]]], ["balls", snd.balls], ["cars", snd.cars_src],
+			["fountain", [src["fountain"]]], ["stage", [src["stage"]]], ["whisper", [src["whisper"]]], ["balls", snd.balls], ["cars", snd.cars_src],
 			["steps", [snd.feet]], ["clap", [snd.hands]], ["whistle", [snd.mouth]]]:
 		var srcs: Array = ch[1]
 		_strip(v, ch[0], srcs, -40.0, 12.0, srcs[0].volume_db, func(x: float, mute: bool) -> String:

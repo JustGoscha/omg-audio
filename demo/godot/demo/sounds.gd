@@ -29,7 +29,18 @@ var STATIC := [
 	# a woman humming quietly on the radar dome's stage (layout.json
 	# "radome"; a dry take: the dome's echo is the engine's) — 60 dB at 1 m
 	["stage", Vector2(-41.9, 30), 2.36, "hum48.ogg", spl(1.0, 84, 54)],
+	# someone seated behind the Great Hall's back row, whispering through
+	# the seminar (level.gd `_whisperer`): at their mouth, a whisper's level
+	["whisper", Vector2(DemoLevel.WHISPER_MOUTH.x, DemoLevel.WHISPER_MOUTH.y), DemoLevel.WHISPER_MOUTH.z,
+		"whisper/whisper_0.ogg", WHISPER_LEVEL],
 ]
+# A whisper, dB SPL at 1 m: a soft whisper is ~30 dB at 1.5 m in the usual
+# level tables, 34 at 1 m — 30 dB under the presenter's voice.
+const WHISPER_LEVEL := 35.0
+# The whisper pauses this long (s) between passes of its 29 s take, fading
+# out and in over `WHISPER_FADE_S` (the take's ends are not silence).
+const WHISPER_GAP_S := 2.0
+const WHISPER_FADE_S := 0.2
 # The recordings that loop take a break after each pass: they play, ring
 # out through the town, and start again (the fountain runs on).
 const LOOP_GAP_S := 10.0
@@ -108,6 +119,8 @@ func setup(w: OmgWorld, r: Node3D, l: DemoLevel, pl: DemoPlayer) -> void:
 		sources[d[0]] = _src(d[0], d[1], d[2], d[3], d[4])
 		if d[0] in GAPPED:
 			sources[d[0]].loop_gap = LOOP_GAP_S
+	sources["whisper"].loop_gap = WHISPER_GAP_S
+	sources["whisper"].loop_fade = WHISPER_FADE_S
 	var i := 0
 	for s in DemoLevel.CLUB_SPEAKERS:
 		# the club's track loops on without a break (a club doesn't pause)
