@@ -24,6 +24,19 @@ it: the FDN's level calibrated against the kernel's synthesis (the same
 band filters, the same onset), and a kernel that keeps following small
 changes (rebuilt as they accumulate, crossfaded).
 
+### In Godot, the first clap after a room switches is off (Dec 18)
+A Godot host (8 × 6 × 3.5 m plaster room ↔ 4 × 4 × 2.6 m curtains and
+carpet, swapped in one frame, a clap every 0.5 s, the reverb measured
+40–450 ms after each clap; the ear's adaptation on or off alike): the
+clap 0.25 s after a dead room turns live rings 2.2 dB over the live
+room's level, in every run (5 of 5); the clap 0.25 s after a live room
+turns dead rings 5–12 dB over the dead room's, varying run to run, as it
+did before the geometry change became a world change. From the next clap
+(0.75 s) both are within 0.5 dB. Headless (`fx_geometry_change`, the
+threaded engine on the GPU) the same switch's first clap is within 1 dB:
+something in the host — its quality governor, the mixer's budget, when
+the dead room's first kernel is built — is not in the headless test yet.
+
 ### Godot smoke test: the fx one-shot silent ~1 run in 5 (Dec 18)
 `demo/godot/test.gd` step 2 (a probe added right after the level's
 geometry, a one-shot played after a 300 ms settle) rendered nothing in 3
