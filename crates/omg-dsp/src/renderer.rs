@@ -615,12 +615,16 @@ pub struct Renderer {
     dense: crate::dense::DenseConv,
     /// The engine time the convolver's input continues at.
     dense_at: f64,
-    /// The FDNs' input normalization (`Fdn::energy_norm`, own, remote and
-    /// early), taken at each re-selection: [own from, own to, remote from,
-    /// remote to, early from, early to] — each period glides from the
+    /// The early FDN's output normalization (`Fdn::energy_norm`), taken
+    /// at each re-selection: [from, to] — each period glides from the
     /// last value to the new one, the same on the per-sample and the block
     /// path.
-    norms: Option<[f32; 6]>,
+    norms: Option<[f32; 2]>,
+    /// The late FDNs' input normalization (own, remote): the decay set's
+    /// (`Fdn::energy_norm_set`), from the block that set it on, over the
+    /// network's de-click ramp (`fdn::DECAY_GLIDE_S`).
+    own_norm: Smoothed,
+    remote_norm: Smoothed,
     /// Turn the dense output about z by this (a host whose bus is in the
     /// listener's yaw frame while its kernels are in the world's: the
     /// web), smoothed. 0: the bus and the kernels share a frame.
@@ -764,6 +768,8 @@ impl Renderer {
             dense: crate::dense::DenseConv::new(),
             dense_at: f64::NAN,
             norms: None,
+            own_norm: Smoothed::new(1.0, crate::fdn::DECAY_GLIDE_S, sample_rate),
+            remote_norm: Smoothed::new(1.0, crate::fdn::DECAY_GLIDE_S, sample_rate),
             dense_yaw: Smoothed::new(0.0, 0.03, sample_rate),
             since_params: 0,
             update_interval: 0.05 * sample_rate as f64,
@@ -1244,6 +1250,21 @@ impl Renderer {
             // tail rings out through the last doorway direction.
             None => self.remote_level.set(0.0),
         }
+        // what goes in from now is calibrated for the decay just set (a
+        // network asleep takes it at once: `Fdn::settle` on waking)
+        let own = self.fdn.energy_norm_set();
+        if self.first_params || self.fdn_idle >= self.fdn.idle_after() {
+            self.own_norm.snap(own);
+        } else {
+            self.own_norm.set(own);
+        }
+        let rem = self.remote_fdn.energy_norm_set();
+        if self.first_params || self.remote_idle >= self.remote_fdn.idle_after() {
+            self.remote_norm.snap(rem);
+        } else {
+            self.remote_norm.set(rem);
+        }
+
 
         // the dense early field: the early network's decay set so its
         // output arrives as late on average as the field does (gliding
@@ -1396,10 +1417,10 @@ impl Renderer {
     /// crossfades index changes) and refresh the remote-reverb aperture
     /// spread from the smoothed door direction.
     fn reselect(&mut self, yaw: f32, pitch: f32, roll: f32) {
-        let (own, rem, ear) = (self.fdn.energy_norm(), self.remote_fdn.energy_norm(), self.early_fdn.energy_norm());
+        let ear = self.early_fdn.energy_norm();
         self.norms = Some(match self.norms {
-            Some([_, o, _, r, _, e]) => [o, own, r, rem, e, ear],
-            None => [own, own, rem, rem, ear, ear],
+            Some([_, e]) => [e, ear],
+            None => [ear, ear],
         });
         // the early field's lines weighted by where it comes from: an
         // energy density 1 + 3·a·cos θ about its mean direction (a the
@@ -1657,7 +1678,8 @@ impl Renderer {
         let own_gate = if own_level > 1e-6 || self.fdn_level.target_val() > 1e-6 { 1.0 } else { 0.0 };
         let wet_in = self.send_eq.shape(x * own_gate, self.send_low.tick(), self.send_high.tick());
         // energy-calibrated on the way in (`Fdn::energy_norm`)
-        let [own_norm, rem_norm, early_norm] = self.norm_at(RESELECT_EVERY - 1 - self.reselect_countdown);
+        let early_norm = self.norm_at(RESELECT_EVERY - 1 - self.reselect_countdown);
+        let (own_norm, rem_norm) = (self.own_norm.tick(), self.remote_norm.tick());
         let own_in = if self.mute_own_fdn { 0.0 } else { wet_in * own_norm };
         fdn_step(&mut self.fdn, &mut self.fdn_idle, own_in, 1.0, own_level * mix, own_gate, &self.fdn_dirs, foa);
 
@@ -1687,13 +1709,13 @@ impl Renderer {
         fdn_step(&mut self.early_fdn, &mut self.early_idle, early_in, 1.0, early_level * mix * early_norm, early_gate, &self.early_spread, foa);
     }
 
-    /// The FDNs' input normalization `k` samples into a re-selection
-    /// period (own, remote, early).
+    /// The early FDN's output normalization `k` samples into a
+    /// re-selection period.
     #[inline]
-    fn norm_at(&self, k: u32) -> [f32; 3] {
-        let [a, b, c, d, e, f] = self.norms.unwrap_or([1.0; 6]);
+    fn norm_at(&self, k: u32) -> f32 {
+        let [e, f] = self.norms.unwrap_or([1.0; 2]);
         let t = (k + 1) as f32 / RESELECT_EVERY as f32;
-        [a + (b - a) * t, c + (d - c) * t, e + (f - e) * t]
+        e + (f - e) * t
     }
 
     /// `late` for block samples `off..off + x.len()` (`x[j]` = the source
@@ -1716,7 +1738,8 @@ impl Renderer {
         // `Fdn::energy_norm`), gliding over each re-selection period
         let k0 = RESELECT_EVERY - self.reselect_countdown - m as u32;
         for (j, &x) in x.iter().enumerate() {
-            let [own_norm, rem_norm, e_norm] = self.norm_at(k0 + j as u32);
+            let e_norm = self.norm_at(k0 + j as u32);
+            let (own_norm, rem_norm) = (self.own_norm.tick(), self.remote_norm.tick());
             let own_level = self.fdn_level.tick();
             let mix = self.fdn_mix.tick();
             let gate = if own_level > 1e-6 || self.fdn_level.target_val() > 1e-6 { 1.0 } else { 0.0 };

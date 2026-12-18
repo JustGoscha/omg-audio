@@ -10,6 +10,33 @@ against CLAUDE.md; measure before and after with impulses
 
 ## Known issues (measured, not fixed)
 
+### A still room's reverb steps ~1 dB when its kernel takes over (Dec 18)
+Standing still in a room (`crates/omg-audio/tests/fx_geometry_change.rs`,
+an 8 × 6 m brick room, claps every 0.5 s), the reverb measured 40–450 ms
+after each clap steps ~1.3 dB down ~3 s in: the parametric late field
+(the FDN) plays the traced response first, the convolution kernel built
+from it later, and the two don't agree to the dB. The kernel itself is a
+snapshot rebuilt only when the response moved more than ~0.6 dB
+(`KERNEL_CHANGE`), so a settled room's level sits anywhere within ±1 dB
+of the traced one, depending on when its snapshot was taken. The test
+compares against the kernel-steady level for that reason. What would fix
+it: the FDN's level calibrated against the kernel's synthesis (the same
+band filters, the same onset), and a kernel that keeps following small
+changes (rebuilt as they accumulate, crossfaded).
+
+### Godot smoke test: the fx one-shot silent ~1 run in 5 (Dec 18)
+`demo/godot/test.gd` step 2 (a probe added right after the level's
+geometry, a one-shot played after a 300 ms settle) rendered nothing in 3
+of 14 runs after the geometry change was made a world change
+(`Tracer::geometry_changed`), 0 of 6 before. A copy of the test that
+stops after step 2, the engine's ticks logged, passed 24 of 24 on the
+new engine: the failure needs the whole test around it (runs back to
+back) and wasn't caught. Both engines load alike (~0.5 s building the
+level, a 0.47 s first tick for its edges, then one tick with the probe
+and none for 300+ ms while the host's first config makes the GPU walker);
+after the level the new one walks on the CPU until the GPU's first walk
+lands (3–30 ms a tick) where the old played the direct sound alone.
+
 ### A whisper at the ear: no louder inside 30 cm (Nov 13)
 The Godot hall has someone seated behind the back row, whispering (35 dB
 at 1 m; `level.gd _whisperer`, `sounds.gd` "whisper") while the presenter

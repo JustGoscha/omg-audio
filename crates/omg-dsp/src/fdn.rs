@@ -119,6 +119,21 @@ const INJECT: f32 = 0.35;
 const INJECT_SIGN: [f32; NLINES] = [1.0, -1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0];
 const INJECT_SIGN_B: [f32; NLINES] = [1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0];
 
+/// How fast a late network's decay goes to a new one (`set_rt60`), and
+/// its input's calibration with it (the renderer's): at once but for a
+/// de-click ramp. In one sample the loop's gains and the input's scale
+/// step, and what the lines carry steps with them: a crack at every room
+/// changed (1 ms leaves a −35 dB edge, and a clap is calibrated for the
+/// decay it rings at from 5 ms after the change on). Gliding over 0.1 s
+/// instead calibrated a clap entering meanwhile for the old decay and
+/// rang it at the new: a live room's first clap after a dead one up to
+/// 16 dB too loud (`fx_fdn_room_change`).
+pub const DECAY_GLIDE_S: f32 = 0.001;
+/// The early network's: its decay follows the field's arrival time
+/// (`set_centre`) and is calibrated at its output — what it holds plays
+/// at the decay it has now, whatever the glide.
+const EARLY_GLIDE_S: [f32; 2] = [0.1, 0.15];
+
 pub struct Fdn {
     /// The input's diffusion (`Diffuser`) before the lines.
     diffuser: Diffuser,
@@ -151,7 +166,14 @@ impl Fdn {
     /// The early network (`ParamBlock::early`): short lines, injection
     /// signs of its own — a short diffuse field beside the two late ones.
     pub fn early(sample_rate: f32) -> Self {
-        Self::with_diffuser(sample_rate, LEN_MS_E, INJECT_SIGN_E, Diffuser::scaled(sample_rate, EARLY_DIFFUSER))
+        Self::with_diffuser(sample_rate, LEN_MS_E, INJECT_SIGN_E, Diffuser::scaled(sample_rate, EARLY_DIFFUSER)).early_glide()
+    }
+
+    fn early_glide(mut self) -> Self {
+        let sr = self.sample_rate;
+        self.gains = core::array::from_fn(|i| Smoothed::new(self.gains[i].current(), EARLY_GLIDE_S[0], sr));
+        self.damp_coef = core::array::from_fn(|i| Smoothed::new(self.damp_coef[i].current(), EARLY_GLIDE_S[1], sr));
+        self
     }
 
     /// `early`'s of its own (as `seeded`): the dense early fields of two
@@ -169,7 +191,7 @@ impl Fdn {
         };
         let len = core::array::from_fn(|i| LEN_MS_E[i] * (1.0 + 0.12 * (next() - 0.5)));
         let sign = core::array::from_fn(|i| if next() < 0.5 { -INJECT_SIGN_E[i] } else { INJECT_SIGN_E[i] });
-        Self::with_diffuser(sample_rate, len, sign, Diffuser::scaled(sample_rate, EARLY_DIFFUSER))
+        Self::with_diffuser(sample_rate, len, sign, Diffuser::scaled(sample_rate, EARLY_DIFFUSER)).early_glide()
     }
 
     /// The decay for an output arriving `ts` after the input on average:
@@ -229,8 +251,8 @@ impl Fdn {
                 .collect(),
             lens,
             damps: [OnePoleLp::default(); NLINES],
-            gains: [Smoothed::new(0.7, 0.1, sample_rate); NLINES],
-            damp_coef: [Smoothed::new(1.0, 0.15, sample_rate); NLINES],
+            gains: [Smoothed::new(0.7, DECAY_GLIDE_S, sample_rate); NLINES],
+            damp_coef: [Smoothed::new(1.0, DECAY_GLIDE_S, sample_rate); NLINES],
             xover: OnePoleLp::coef(XOVER_HZ, sample_rate),
             sample_rate,
             bands: band_points(sample_rate),
@@ -269,6 +291,13 @@ impl Fdn {
     /// whose loss at the high band's centre against the mid band's is
     /// exactly g_high / g_mid per pass; the line gain makes up its loss at
     /// the mid centre, so the mids decay at `rt60_mid` exactly.
+    ///
+    /// At once (`DECAY_GLIDE_S`): the decay is the room's, and when the
+    /// room changes (walls rebuilt, a door, another room's field the
+    /// loudest) what rings in the lines decays at the new rate from now,
+    /// and what goes in is calibrated for the decay it will have
+    /// (`energy_norm_set`: an input comes round the loop a line later,
+    /// at the decay set).
     pub fn set_rt60(&mut self, rt60_mid: f32, rt60_high: f32) {
         for i in 0..NLINES {
             let len_s = self.lens[i] / self.sample_rate;
@@ -298,18 +327,28 @@ impl Fdn {
     /// ḡ² / (1 − ḡ²). A level `L` times it plays energy L² — at any RT60,
     /// like a path of gain L.
     ///
-    /// From the decay the lines have NOW (their smoothed gains): a new
-    /// RT60 glides in, and so does the normalization with it. Applied to
-    /// the input, it scales what goes in; what already rings keeps its
-    /// energy and decays at the new rate — a decay that changes never
-    /// rescales the tail in place (a step at every new RT60).
+    /// From the decay the lines have NOW. Applied to the input, it scales
+    /// what goes in; what already rings keeps its energy and decays at the
+    /// new rate — a decay that changes never rescales the tail in place
+    /// (a step at every new RT60).
     pub fn energy_norm(&self) -> f32 {
+        self.norm_of(|s| s.current())
+    }
+
+    /// `energy_norm` at the decay set (`set_rt60`), where the lines are
+    /// going: what goes in now comes round the loop a line later (30 ms
+    /// and more), the decay there by then.
+    pub fn energy_norm_set(&self) -> f32 {
+        self.norm_of(|s| s.target_val())
+    }
+
+    fn norm_of(&self, at: impl Fn(&Smoothed) -> f32) -> f32 {
         let g2 = self
             .gains
             .iter()
             .zip(&self.damp_coef)
             .map(|(g, s)| {
-                let g = g.current() * shelf_gain(s.current(), self.xover, MID_HZ, self.sample_rate);
+                let g = at(g) * shelf_gain(at(s), self.xover, MID_HZ, self.sample_rate);
                 g * g
             })
             .sum::<f32>()
