@@ -528,7 +528,15 @@ fn sim_loop(
     let mut next = Instant::now();
     let mut held: Vec<SimCmd> = Vec::new();
     while !stop.load(Ordering::Relaxed) {
-        for c in held.drain(..).chain(std::iter::from_fn(|| rx.try_recv().ok())) {
+        let cmds: Vec<SimCmd> = held.drain(..).chain(std::iter::from_fn(|| rx.try_recv().ok())).collect();
+        // geometry sent more than once since the last tick (walls moving
+        // every frame): the latest only — each one built for nothing
+        // delays the tick that hears it
+        let last_geometry = cmds.iter().rposition(|c| matches!(c, SimCmd::Geometry(_)));
+        for (i, c) in cmds.into_iter().enumerate() {
+            if matches!(c, SimCmd::Geometry(_)) && Some(i) != last_geometry {
+                continue;
+            }
             handle(&mut sim, c);
         }
         let t0 = Instant::now();

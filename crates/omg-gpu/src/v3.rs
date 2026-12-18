@@ -123,6 +123,14 @@ const MAX_PASSES: u32 = 16;
 /// Walks between two probes of the driver's round trip.
 const LATENCY_PROBE: u32 = 16;
 
+struct MeshBufs {
+    nodes: wgpu::Buffer,
+    prims: wgpu::Buffer,
+    mats: wgpu::Buffer,
+    edges: wgpu::Buffer,
+    n_edges: u32,
+}
+
 impl GpuV3Tracer {
     /// None when no usable adapter exists — callers keep the CPU walk.
     /// An empty mesh (free field) is fine: one never-hit dummy node.
@@ -165,30 +173,7 @@ impl GpuV3Tracer {
         };
         let (walk_pipe, resolve_pipe, probe_pipe, connect_pipe) = (pipe("walk"), pipe("resolve"), pipe("probe"), pipe("connect"));
 
-        let (mut nodes, mut prims, mut mats) = flatten_mesh(mesh);
-        if nodes.is_empty() {
-            // free field: a leaf with no prims whose box nothing enters
-            nodes.push(GpuBvhNode { bmin: [1e30; 3], a: 0x8000_0000, bmax: [-1e30; 3], b: 0 });
-        }
-        if prims.is_empty() {
-            prims.push(bytemuck::Zeroable::zeroed());
-        }
-        if mats.is_empty() {
-            mats.push(bytemuck::Zeroable::zeroed());
-        }
-        let static_buf = |label: &str, bytes: &[u8]| {
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some(label),
-                contents: bytes,
-                usage: wgpu::BufferUsages::STORAGE,
-            })
-        };
-        let edge_set = omg_core::v3::EdgeSet::build(mesh);
-        let n_edges = edge_set.edges.len() as u32;
-        let edges = static_buf("v3-edges", bytemuck::cast_slice(&edge_set.flat()));
-        let nodes = static_buf("v3-nodes", bytemuck::cast_slice(&nodes));
-        let prims = static_buf("v3-prims", bytemuck::cast_slice(&prims));
-        let mats = static_buf("v3-mats", bytemuck::cast_slice(&mats));
+        let MeshBufs { nodes, prims, mats, edges, n_edges } = Self::mesh_bufs(&device, mesh);
         use wgpu::BufferUsages as U;
         let buf = |label: &str, bytes: usize, usage: U| {
             device.create_buffer(&wgpu::BufferDescriptor {
@@ -269,6 +254,52 @@ impl GpuV3Tracer {
             walks: 0,
             waited: 0.0,
         })
+    }
+
+    /// The mesh as the walk reads it: its BVH, triangles, materials and
+    /// diffraction edges in storage buffers.
+    fn mesh_bufs(device: &wgpu::Device, mesh: &Mesh) -> MeshBufs {
+        let (mut nodes, mut prims, mut mats) = flatten_mesh(mesh);
+        if nodes.is_empty() {
+            // free field: a leaf with no prims whose box nothing enters
+            nodes.push(GpuBvhNode { bmin: [1e30; 3], a: 0x8000_0000, bmax: [-1e30; 3], b: 0 });
+        }
+        if prims.is_empty() {
+            prims.push(bytemuck::Zeroable::zeroed());
+        }
+        if mats.is_empty() {
+            mats.push(bytemuck::Zeroable::zeroed());
+        }
+        let static_buf = |label: &str, bytes: &[u8]| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents: bytes,
+                usage: wgpu::BufferUsages::STORAGE,
+            })
+        };
+        let edge_set = omg_core::v3::EdgeSet::build(mesh);
+        let n_edges = edge_set.edges.len() as u32;
+        MeshBufs {
+            edges: static_buf("v3-edges", bytemuck::cast_slice(&edge_set.flat())),
+            nodes: static_buf("v3-nodes", bytemuck::cast_slice(&nodes)),
+            prims: static_buf("v3-prims", bytemuck::cast_slice(&prims)),
+            mats: static_buf("v3-mats", bytemuck::cast_slice(&mats)),
+            n_edges,
+        }
+    }
+
+    /// Walk a new mesh (the level's geometry changed while it plays): its
+    /// buffers made on this device and bound, the device, queue and
+    /// compiled pipelines kept — making those again is what a new tracer
+    /// costs (~0.1–0.4 s: a game moving walls stalled its simulation on
+    /// it). A walk in flight, over the old mesh, is finished and dropped.
+    pub fn set_mesh(&mut self, mesh: &Mesh) {
+        if self.flight.is_some() {
+            self.poll(true);
+        }
+        let MeshBufs { nodes, prims, mats, edges, n_edges } = Self::mesh_bufs(&self.device, mesh);
+        (self.nodes, self.prims, self.mats, self.edges, self.n_edges) = (nodes, prims, mats, edges, n_edges);
+        self.rebind();
     }
 
     fn bind(device: &wgpu::Device, pipe: &wgpu::ComputePipeline, bufs: &[(u32, &wgpu::Buffer)]) -> wgpu::BindGroup {
@@ -696,6 +727,8 @@ struct Driver {
     jobs: std::sync::mpsc::SyncSender<WalkJob>,
     done: std::sync::mpsc::Receiver<Walked>,
     busy: Arc<std::sync::atomic::AtomicBool>,
+    /// New meshes for the driver's tracer, taken before its next walk.
+    meshes: std::sync::mpsc::Sender<Box<Mesh>>,
 }
 
 impl GpuV3Walker {
@@ -713,6 +746,7 @@ impl GpuV3Walker {
         tracer.sliced = true;
         tracer.pace = budget.clamp(0.01, 1.0);
         let (jobs, job_rx) = std::sync::mpsc::sync_channel::<WalkJob>(1);
+        let (meshes, mesh_rx) = std::sync::mpsc::channel::<Box<Mesh>>();
         let (done_tx, done) = std::sync::mpsc::channel();
         let busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stats: Arc<std::sync::Mutex<(f32, f32)>> = Default::default();
@@ -721,6 +755,10 @@ impl GpuV3Walker {
             .name("omg-gpu-walk".into())
             .spawn(move || {
                 while let Ok(job) = job_rx.recv() {
+                    // a mesh sent before this job: the job was made on it
+                    if let Some(m) = mesh_rx.try_iter().last() {
+                        tracer.set_mesh(&m);
+                    }
                     let w = tracer.walk(&job);
                     *st.lock().unwrap() = tracer.time_stats();
                     b.store(false, Ordering::Release);
@@ -732,7 +770,20 @@ impl GpuV3Walker {
                 }
             })
             .ok()?;
-        Some(Self { tracer: None, sync: false, driver: Some(Driver { jobs, done, busy }), stats, n_edges })
+        Some(Self { tracer: None, sync: false, driver: Some(Driver { jobs, done, busy, meshes }), stats, n_edges })
+    }
+
+    /// Walk a new mesh from the next job on (`GpuV3Tracer::set_mesh`; a
+    /// live walker's tracer takes it on its own thread before that job).
+    pub fn replace_mesh(&mut self, mesh: &Mesh) {
+        if let Some(t) = &mut self.tracer {
+            t.set_mesh(mesh);
+            self.n_edges = t.n_edges;
+        }
+        if let Some(d) = &self.driver {
+            self.n_edges = omg_core::v3::EdgeSet::build(mesh).edges.len() as u32;
+            let _ = d.meshes.send(Box::new(mesh.clone()));
+        }
     }
 }
 
@@ -776,5 +827,10 @@ impl omg_core::v3::walker::V3Walker for GpuV3Walker {
 
     fn walks_late(&self) -> bool {
         false
+    }
+
+    fn set_mesh(&mut self, mesh: &Mesh) -> bool {
+        self.replace_mesh(mesh);
+        true
     }
 }

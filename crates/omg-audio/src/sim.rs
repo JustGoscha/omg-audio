@@ -736,31 +736,24 @@ impl Simulation {
     }
 
     /// Replace the level geometry (builds its acceleration structure:
-    /// milliseconds for a building, ~a second for a town — do it at load).
+    /// milliseconds for a building, ~a second for a town). At load, or
+    /// while it plays — walls moved, a room rebuilt, every frame if they
+    /// move on: the world changed, traced as when a door moves
+    /// (`Tracer::geometry_changed`), not as a new world. The tracer keeps
+    /// what still holds and the walker its device (`V3Walker::set_mesh`;
+    /// one that can't is made again — an external one, a web host's, is
+    /// replaced by the configured compute as before: install it again).
+    /// A new tracer and walker at every change left a GPU-walked level
+    /// with the direct sound alone for as long as its walls moved.
     pub fn set_geometry(&mut self, geometry: Geometry) {
         let (mesh, grade) = geometry.build();
         self.mesh = mesh;
         self.grade = grade;
-        // the smoothed fields belong to the old world
-        self.tracer = Tracer::new(self.cfg.seed);
-        self.tracer.v4 = self.cfg.v4;
-        self.tracer.v5 = self.cfg.v5;
-        self.tracer.v6 = self.cfg.v6;
-        self.tracer.v61 = self.cfg.v61;
-        self.tracer.v62 = self.cfg.v62;
-        self.tracer.v63 = self.cfg.v63;
-        self.tracer.v64 = self.cfg.v64;
-        self.tracer.v65 = self.cfg.v65;
-        self.tracer.v66 = self.cfg.v66;
-        self.tracer.portals = self.cfg.portals;
-        self.tracer.guide = self.cfg.guide;
-        self.tracer.clearance = self.cfg.clearance;
-        self.tracer.threads = self.cfg.walk_threads;
-        self.tracer.debug = self.debug_paths;
-        for s in &mut self.sources {
-            s.traced = None;
+        self.tracer.geometry_changed();
+        let kept = self.walker.as_mut().is_some_and(|w| w.set_mesh(&self.mesh));
+        if !kept {
+            self.make_walker();
         }
-        self.make_walker();
     }
 
     /// Install an external ray walker built on the CURRENT geometry (a

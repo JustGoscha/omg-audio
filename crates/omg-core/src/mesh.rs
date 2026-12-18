@@ -16,6 +16,7 @@ use crate::vec3::Vec3;
 const LEAF_SIZE: usize = 4;
 const LEAF_BIT: u32 = 1 << 31;
 
+#[derive(Clone)]
 pub struct Mesh {
     pub positions: Vec<Vec3>,
     pub indices: Vec<[u32; 3]>,
@@ -60,6 +61,7 @@ struct PackedTri {
     material: u16,
 }
 
+#[derive(Clone)]
 struct BvhNode {
     bmin: Vec3,
     bmax: Vec3,

@@ -2607,8 +2607,11 @@ pub struct Tracer {
     /// The world signature the pool was walked in (a door moved: gone).
     late_pool_sig: u64,
     /// v4: a signature of the world's movable parts (panels) last tick: a
-    /// door closing ends every source's settled average.
+    /// door closing ends every source's settled average. The static
+    /// mesh's generation is in it too (`geometry_changed`).
     world_sig: u64,
+    /// How many times the static mesh was replaced (`geometry_changed`).
+    mesh_gen: u64,
     /// `world_sig` without the doors' leaves (v6.2: only leaves moved).
     fixed_sig: u64,
     /// Each aperture's leaf as last seen (to the millimetre; v6.2: which
@@ -2996,6 +2999,7 @@ impl Tracer {
             late_pool: std::collections::VecDeque::new(),
             late_pool_sig: 0,
             world_sig: 0,
+            mesh_gen: 0,
             fixed_sig: 0,
             leaf_at: HashMap::default(),
             swinging: Vec::new(),
@@ -3094,6 +3098,33 @@ impl Tracer {
         } else {
             1.0
         }
+    }
+
+    /// The level's static geometry was replaced while it plays (walls
+    /// moved, a room rebuilt: `Simulation::set_geometry`). The world
+    /// changed, as when a door moves, and is traced as such — not as a new
+    /// world: the mesh's generation is part of the world's signature
+    /// (`prepare`), so the averages restart where the change starts and
+    /// where it comes to rest, with moving ticks between (a wall sliding
+    /// for seconds is one motion), and every record kept by that signature
+    /// starts over (the late paths kept for reuse, the clearances); what
+    /// was solved over the old mesh is redone (its mirror faces, its edges
+    /// and the paths bent over them, the portals' records); walks launched
+    /// on the old mesh are dropped and the CPU walks until one launched on
+    /// the new mesh lands. A new tracer at every change — what this
+    /// replaces — waited on a GPU walker that never caught up while the
+    /// walls moved on: no reflections and no reverb, the direct sound
+    /// alone, for as long as they moved (`fx_geometry_change`).
+    pub fn geometry_changed(&mut self) {
+        self.mesh_gen = self.mesh_gen.wrapping_add(1);
+        self.faces = None;
+        self.edges = None;
+        self.edge_cache.clear();
+        self.src_vis.clear();
+        self.ear_vis = None;
+        self.portal_state.clear();
+        self.epoch = self.epoch.wrapping_add(1);
+        self.walk_stale = true;
     }
 
     fn forget_all(&mut self) {
@@ -4447,7 +4478,10 @@ impl Tracer {
         // next traces as when moving (their history tests say what changed:
         // a door swinging shut must not make every tick a fresh, noisy
         // estimate)
-        let sig = panels_sig(world.panels);
+        // (the static mesh's generation in it: a wall rebuilt elsewhere
+        // is the world changing too, `geometry_changed`)
+        let gen = self.mesh_gen.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let sig = panels_sig(world.panels) ^ gen;
         let changed = sig != self.world_sig;
         // v6.2: only doors' leaves moved — what passes their openings is
         // priced by how much each leaf covers, every tick (`price`): the
@@ -4455,7 +4489,7 @@ impl Tracer {
         // level played a young estimate's heavy tail: the cathedral's
         // flute +16 dB, the living room's piano +18 over their levels as
         // the hall's door was opened and shut — Godot, Oct 31)
-        let fixed = if self.v62 { panels_sig(&world.panels.iter().filter(|(a, b, _)| !world.apertures.iter().any(|ap| ap.leaf == Some((*a, *b)))).copied().collect::<Vec<_>>()) } else { sig };
+        let fixed = if self.v62 { panels_sig(&world.panels.iter().filter(|(a, b, _)| !world.apertures.iter().any(|ap| ap.leaf == Some((*a, *b)))).copied().collect::<Vec<_>>()) ^ gen } else { sig };
         let leaves_only = self.v62 && self.v63 && changed && fixed == self.fixed_sig;
         self.fixed_sig = fixed;
         // the apertures whose leaf moved

@@ -12,6 +12,7 @@
 
 use super::fold::{Walk, WalkJob};
 use super::{Budget, Source, SourceField, Tracer, World};
+use crate::mesh::Mesh;
 use crate::vec3::Vec3;
 
 /// Walks a flat v3 job (see `fold.rs` for the format).
@@ -36,6 +37,14 @@ pub trait V3Walker: Send {
     /// whole, from where the listener is (`Tracer::trace_walked`).
     fn walks_late(&self) -> bool {
         true
+    }
+
+    /// The level's mesh was replaced while it plays (walls moved:
+    /// `Simulation::set_geometry`): walk `mesh` from the next job on,
+    /// keeping what is costly to make (a GPU's device, its compiled
+    /// pipelines). False when this walker can't: the host makes a new one.
+    fn set_mesh(&mut self, _mesh: &Mesh) -> bool {
+        false
     }
 }
 

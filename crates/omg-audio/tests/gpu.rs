@@ -57,7 +57,9 @@ fn gpu_walk_matches_the_cpu_walk() {
 #[test]
 fn async_gpu_walks_arrive_a_tick_late() {
     // the real-time mode: a tick never waits for the GPU; paced like a
-    // host's 20 Hz loop, the walks land and the late field builds up
+    // host's 20 Hz loop, the walks land and the late field builds up. The
+    // first tick, before any walk landed, the CPU walks (a level is heard
+    // with its reflections at once, `Tracer::geometry_changed`)
     let mut sim = Simulation::new(Config { compute: Compute::Gpu, ..Config::default() });
     sim.set_geometry(shoebox());
     if !sim.gpu_active() {
@@ -67,7 +69,7 @@ fn async_gpu_walks_arrive_a_tick_late() {
     let src = sim.add_source(SourceDesc::at([2.0, 2.0, 1.5]));
     sim.set_listener([5.5, 4.0, 1.6], 0.0, 0.0, 0.0);
     let first = sim.tick();
-    let direct_only = first.block(src).unwrap().taps.len();
+    let first_taps = first.block(src).unwrap().taps.len();
     let mut f = first;
     for _ in 0..30 {
         std::thread::sleep(std::time::Duration::from_millis(20));
@@ -78,8 +80,9 @@ fn async_gpu_walks_arrive_a_tick_late() {
     // parametric stand-in, set by the response's centre time (~0.7 s here
     // on the CPU too)
     let rt = sim.dense_response(src).map(|d| d.rt60()[1]).unwrap_or(0.0);
-    eprintln!("async gpu: first tick {direct_only} taps, later {} taps, traced rt60 {rt:.2} s (stand-in {:?})", pb.taps.len(), pb.reverb.rt60);
-    assert!(pb.taps.len() > direct_only, "reflections arrive");
+    eprintln!("async gpu: first tick {first_taps} taps, later {} taps, traced rt60 {rt:.2} s (stand-in {:?})", pb.taps.len(), pb.reverb.rt60);
+    assert!(first_taps > 1, "reflections from the first tick, not the direct sound alone");
+    assert!(pb.taps.len() > 1, "reflections once the GPU's walks land");
     assert!(rt > 0.7, "a traced tail, not the fallback: {rt:.2} s");
 }
 
