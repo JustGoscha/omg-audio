@@ -37,18 +37,16 @@ threaded engine on the GPU) the same switch's first clap is within 1 dB:
 something in the host — its quality governor, the mixer's budget, when
 the dead room's first kernel is built — is not in the headless test yet.
 
-### Godot smoke test: the fx one-shot silent ~1 run in 5 (Dec 18)
-`demo/godot/test.gd` step 2 (a probe added right after the level's
-geometry, a one-shot played after a 300 ms settle) rendered nothing in 3
-of 14 runs after the geometry change was made a world change
-(`Tracer::geometry_changed`), 0 of 6 before. A copy of the test that
-stops after step 2, the engine's ticks logged, passed 24 of 24 on the
-new engine: the failure needs the whole test around it (runs back to
-back) and wasn't caught. Both engines load alike (~0.5 s building the
-level, a 0.47 s first tick for its edges, then one tick with the probe
-and none for 300+ ms while the host's first config makes the GPU walker);
-after the level the new one walks on the CPU until the GPU's first walk
-lands (3–30 ms a tick) where the old played the direct sound alone.
+### Godot smoke test: the club through its closed door varies (Dec 18)
+`demo/godot/test.gd` step 4 (the club's music from inside, then outside
+its closed inner door, 0.7 s after moving): outside is 0.002–0.03 of
+full scale in most runs, but has a long tail — 0.076 in 1 of 6 runs on
+the engine of Dec 17, 0.084 and 0.177 in 2 of 12 on Dec 18's (the 0.177
+over the test's 0.7 × inside: a failed run). Inside is steady (0.22–0.36).
+Not caught; possibly what "A loud room's field through its walls
+converges slowly" describes. (The step-2 one-shot that was silent 3 runs
+in 14 on Dec 18's first build is right 12 of 12 since the level's edge
+set is made in a third of the time.)
 
 ### A whisper at the ear: no louder inside 30 cm (Nov 13)
 The Godot hall has someone seated behind the back row, whispering (35 dB

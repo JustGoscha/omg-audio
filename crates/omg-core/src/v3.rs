@@ -3115,16 +3115,28 @@ impl Tracer {
     /// replaces — waited on a GPU walker that never caught up while the
     /// walls moved on: no reflections and no reverb, the direct sound
     /// alone, for as long as they moved (`fx_geometry_change`).
-    pub fn geometry_changed(&mut self) {
+    ///
+    /// The new mesh's edge set is made here, at once, from the old one
+    /// (`EdgeSet::rebuild`: only what changed is probed again), and the
+    /// walker takes this same set (`edge_set`) rather than making its own.
+    pub fn geometry_changed(&mut self, mesh: &Mesh) {
         self.mesh_gen = self.mesh_gen.wrapping_add(1);
         self.faces = None;
-        self.edges = None;
+        self.edges = Some(match self.edges.take() {
+            Some(old) => EdgeSet::rebuild(mesh, &old),
+            None => EdgeSet::build(mesh),
+        });
         self.edge_cache.clear();
         self.src_vis.clear();
         self.ear_vis = None;
         self.portal_state.clear();
         self.epoch = self.epoch.wrapping_add(1);
         self.walk_stale = true;
+    }
+
+    /// The edge set of the mesh last given (`geometry_changed`), if made.
+    pub fn edge_set(&self) -> Option<&EdgeSet> {
+        self.edges.as_ref()
     }
 
     fn forget_all(&mut self) {
@@ -6572,6 +6584,103 @@ pub struct EdgeSet {
     /// Each edge's twin: the parallel edge across a thin end face (a door
     /// jamb, a wall's end — closer than `TWIN_M`), if any (`price_bend`).
     twin: Vec<Option<u32>>,
+    /// What the probes found for each candidate edge (`exposed`, by its
+    /// ends), and the triangles they probed: a rebuild after the geometry
+    /// changed (`rebuild`) probes again only the edges near what changed.
+    verdicts: HashMap<[u32; 6], bool>,
+    tris: std::collections::HashSet<[u32; 9]>,
+}
+
+/// How far an edge's verdict reads the mesh around it: `exposed`'s probes
+/// start 2 cm off the edge and look `R` = 0.5 m (their ground test 0.25 m
+/// out, 1 m up and all the way down), `seam`'s 3 cm across and 5 cm up.
+/// A triangle changed within this, or anywhere under that, may change it.
+const PROBE_REACH: f32 = 0.6;
+const PROBE_UP: f32 = 1.6;
+
+fn tri_key(mesh: &Mesh, t: usize) -> [u32; 9] {
+    let mut k = [0u32; 9];
+    for (v, &i) in mesh.indices[t].iter().enumerate() {
+        let p = mesh.positions[i as usize];
+        k[v * 3..v * 3 + 3].copy_from_slice(&[p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]);
+    }
+    k
+}
+
+fn edge_key(a: Vec3, b: Vec3) -> [u32; 6] {
+    [a.x.to_bits(), a.y.to_bits(), a.z.to_bits(), b.x.to_bits(), b.y.to_bits(), b.z.to_bits()]
+}
+
+/// The triangles one mesh has and the other hasn't, as boxes in a plan
+/// grid: what may have changed an edge's verdict (`EdgeSet::rebuild`).
+struct Changed {
+    boxes: Vec<(Vec3, Vec3)>,
+    grid: HashMap<(i32, i32), Vec<u32>>,
+    /// Too many to look up one by one, or a box over the whole level (the
+    /// ground's far field when the level's bounds moved): probe it all.
+    all: bool,
+}
+
+impl Changed {
+    const CELL: f32 = 2.0;
+
+    fn between(keys: &std::collections::HashSet<[u32; 9]>, old: &std::collections::HashSet<[u32; 9]>) -> Self {
+        let mut boxes = Vec::new();
+        let mut add = |p: [u32; 9]| {
+            let v = |i: usize| Vec3::new(f32::from_bits(p[i * 3]), f32::from_bits(p[i * 3 + 1]), f32::from_bits(p[i * 3 + 2]));
+            let (a, b, c) = (v(0), v(1), v(2));
+            boxes.push((
+                Vec3::new(a.x.min(b.x).min(c.x), a.y.min(b.y).min(c.y), a.z.min(b.z).min(c.z)),
+                Vec3::new(a.x.max(b.x).max(c.x), a.y.max(b.y).max(c.y), a.z.max(b.z).max(c.z)),
+            ));
+        };
+        for k in keys.difference(old) {
+            add(*k);
+        }
+        for k in old.difference(keys) {
+            add(*k);
+        }
+        let mut grid: HashMap<(i32, i32), Vec<u32>> = HashMap::default();
+        let mut all = false;
+        for (i, (lo, hi)) in boxes.iter().enumerate() {
+            let (x0, x1) = ((lo.x / Self::CELL).floor() as i64, (hi.x / Self::CELL).floor() as i64);
+            let (y0, y1) = ((lo.y / Self::CELL).floor() as i64, (hi.y / Self::CELL).floor() as i64);
+            if (x1 - x0 + 1) * (y1 - y0 + 1) > 4096 {
+                all = true;
+                break;
+            }
+            for x in x0..=x1 {
+                for y in y0..=y1 {
+                    grid.entry((x as i32, y as i32)).or_default().push(i as u32);
+                }
+            }
+        }
+        Self { boxes, grid, all }
+    }
+
+    /// Did something change where edge a–b's probes look?
+    fn near(&self, a: Vec3, b: Vec3) -> bool {
+        if self.all {
+            return true;
+        }
+        let r = PROBE_REACH;
+        let lo = Vec3::new(a.x.min(b.x) - r, a.y.min(b.y) - r, f32::MIN);
+        let hi = Vec3::new(a.x.max(b.x) + r, a.y.max(b.y) + r, a.z.max(b.z) + PROBE_UP);
+        let (x0, x1) = ((lo.x / Self::CELL).floor() as i32, (hi.x / Self::CELL).floor() as i32);
+        let (y0, y1) = ((lo.y / Self::CELL).floor() as i32, (hi.y / Self::CELL).floor() as i32);
+        for x in x0..=x1 {
+            for y in y0..=y1 {
+                let Some(list) = self.grid.get(&(x, y)) else { continue };
+                for &i in list {
+                    let (blo, bhi) = self.boxes[i as usize];
+                    if blo.x <= hi.x && bhi.x >= lo.x && blo.y <= hi.y && bhi.y >= lo.y && blo.z <= hi.z {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
 }
 
 /// Words before the edges in `EdgeSet::flat`.
@@ -6593,6 +6702,22 @@ fn cell_key(p: Vec3) -> (i32, i32, i32) {
 
 impl EdgeSet {
     pub fn build(mesh: &Mesh) -> Self {
+        Self::make(mesh, None)
+    }
+
+    /// The edge set of `mesh`, the geometry `prev` was built from having
+    /// changed (walls moved): the same set `build` makes, edge for edge,
+    /// each candidate's probes run again only if a triangle changed near
+    /// it (`Changed::near`) — a set whose walls move while it plays redoes
+    /// its moving parts, not the level around them.
+    pub fn rebuild(mesh: &Mesh, prev: &EdgeSet) -> Self {
+        Self::make(mesh, Some(prev))
+    }
+
+    fn make(mesh: &Mesh, prev: Option<&EdgeSet>) -> Self {
+        let tris: std::collections::HashSet<[u32; 9]> = (0..mesh.indices.len()).map(|t| tri_key(mesh, t)).collect();
+        let changed = prev.map(|p| Changed::between(&tris, &p.tris));
+        let mut verdicts: HashMap<[u32; 6], bool> = HashMap::default();
         let mut by_edge: HashMap<(u32, u32), Vec<u32>> = HashMap::default();
         for (ti, idx) in mesh.indices.iter().enumerate() {
             for k in 0..3 {
@@ -6615,8 +6740,17 @@ impl EdgeSet {
                 [t0, t1] => mesh.tri_normal(*t0).dot(mesh.tri_normal(*t1)).abs() < 0.866,
                 _ => false,
             };
-            if candidate && (b - a).length() > 0.05 && exposed(mesh, a, b) {
-                edges.push((a, b));
+            if candidate && (b - a).length() > 0.05 {
+                let key = edge_key(a, b);
+                let kept = match (prev, &changed) {
+                    (Some(p), Some(c)) => p.verdicts.get(&key).copied().filter(|_| !c.near(a, b)),
+                    _ => None,
+                };
+                let open = kept.unwrap_or_else(|| exposed(mesh, a, b));
+                verdicts.insert(key, open);
+                if open {
+                    edges.push((a, b));
+                }
             }
         }
         let mut grid: HashMap<(i32, i32, i32), Vec<u32>> = HashMap::default();
@@ -6657,6 +6791,8 @@ impl EdgeSet {
             filled: vec![false; n],
             open: vec![1.0; n],
             twin,
+            verdicts,
+            tris,
         }
     }
 
@@ -6803,7 +6939,7 @@ fn seam(mesh: &Mesh, t: u32, a: Vec3, b: Vec3) -> bool {
     for f in [0.25f32, 0.5, 0.75] {
         let q = a + (b - a) * f + out * 0.03;
         let o = q + n * 0.05;
-        if mesh.raycast(o, n * -1.0).is_some_and(|(t, _)| t < 0.1) {
+        if mesh.raycast_within(o, n * -1.0, 0.1).is_some() {
             continued += 1;
         }
     }
@@ -6820,39 +6956,52 @@ fn seam(mesh: &Mesh, t: u32, a: Vec3, b: Vec3) -> bool {
 pub fn exposed(mesh: &Mesh, a: Vec3, b: Vec3) -> bool {
     const N: usize = 32;
     const R: f32 = 0.5;
+    // > 205°: a wall standing on the ground measures 180–200° (rays along
+    // its plane slip by), a gable's rake (wall under a 50° roof) ~220°, an
+    // outside corner or roof ridge ~270°+ — the strings over a building
+    // cross its gables, so they are edges too. As directions in a row: the
+    // fewest that pass. The first point that passes decides; a point
+    // with too few free directions left is given up at once (the same
+    // verdict, a third to a half of the probes: a level's edge set was
+    // 0.1–0.4 s, built again at every change of its geometry).
+    const NEED: usize = 205 * N / 360 + 1;
     let u = (b - a).normalize();
     let helper = if u.z.abs() < 0.9 { Vec3::new(0.0, 0.0, 1.0) } else { Vec3::new(1.0, 0.0, 0.0) };
     let p1 = u.cross(helper).normalize();
     let p2 = u.cross(p1);
-    let mut best = 0usize;
     for f in [0.25f32, 0.5, 0.75] {
         let m = a + (b - a) * f;
-        let free: Vec<bool> = (0..N)
-            .map(|k| {
-                let th = k as f32 * core::f32::consts::TAU / N as f32;
-                let d = p1 * th.cos() + p2 * th.sin();
-                let o = m + d * 0.02;
-                !mesh.raycast(o, d).is_some_and(|(t, _)| t < R) && !under_ground(mesh, o + d * (0.5 * R))
-            })
-            .collect();
+        let mut free = [false; N];
+        let mut blocked = 0usize;
+        for k in 0..N {
+            let th = k as f32 * core::f32::consts::TAU / N as f32;
+            let d = p1 * th.cos() + p2 * th.sin();
+            let o = m + d * 0.02;
+            free[k] = mesh.raycast_within(o, d, R).is_none() && !under_ground(mesh, o + d * (0.5 * R));
+            if !free[k] {
+                blocked += 1;
+                if N - blocked < NEED {
+                    break;
+                }
+            }
+        }
+        if N - blocked < NEED {
+            continue;
+        }
         // longest circular run of free directions
         let mut run = 0usize;
-        let mut longest = 0usize;
         for k in 0..2 * N {
             if free[k % N] {
                 run += 1;
-                longest = longest.max(run.min(N));
+                if run >= NEED {
+                    return true;
+                }
             } else {
                 run = 0;
             }
         }
-        best = best.max(longest);
     }
-    // > 205°: a wall standing on the ground measures 180–200° (rays along
-    // its plane slip by), a gable's rake (wall under a 50° roof) ~220°, an
-    // outside corner or roof ridge ~270°+ — the strings over a building
-    // cross its gables, so they are edges too
-    best * 360 > 205 * N
+    false
 }
 
 /// Is `p` in the earth — a level surface within a metre above it and
@@ -6866,7 +7015,7 @@ pub fn exposed(mesh: &Mesh, a: Vec3, b: Vec3) -> bool {
 /// (By what lies below, not by the surface's facing: a host's winding
 /// may face its ground down. Under a ceiling a floor lies below.)
 fn under_ground(mesh: &Mesh, p: Vec3) -> bool {
-    mesh.raycast(p, Vec3::new(0.0, 0.0, 1.0)).is_some_and(|(t, tri)| t < 1.0 && mesh.tri_normal(tri).z.abs() > 0.5)
+    mesh.raycast_within(p, Vec3::new(0.0, 0.0, 1.0), 1.0).is_some_and(|(_, tri)| mesh.tri_normal(tri).z.abs() > 0.5)
         && mesh.raycast(p, Vec3::new(0.0, 0.0, -1.0)).is_none()
 }
 

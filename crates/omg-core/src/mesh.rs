@@ -659,12 +659,20 @@ impl Mesh {
 
     /// Nearest hit along a normalized ray. Also see `AcousticGeometry`.
     pub fn raycast(&self, o: Vec3, d: Vec3) -> Option<(f32, u32)> {
+        self.raycast_within(o, d, f32::MAX)
+    }
+
+    /// Nearest hit along a normalized ray closer than `t_max` — what
+    /// `raycast` returns when its hit is that close, None otherwise; the
+    /// tree beyond `t_max` is never entered (a probe asking only what lies
+    /// within half a metre walks a few nodes, not the level's).
+    pub fn raycast_within(&self, o: Vec3, d: Vec3, t_max: f32) -> Option<(f32, u32)> {
         if self.nodes4.is_empty() {
             return None;
         }
         let inv = [1.0 / d.x, 1.0 / d.y, 1.0 / d.z];
         let oo = [o.x, o.y, o.z];
-        let (mut best, mut best_tri) = (f32::MAX, u32::MAX);
+        let (mut best, mut best_tri) = (t_max, u32::MAX);
         // Ordered traversal: (child, entry distance), nearer children
         // popped first so `best` shrinks early and culls the far ones.
         let mut stack = [(0u32, 0.0f32); 256];
@@ -721,7 +729,7 @@ impl Mesh {
                 sp += 1;
             }
         }
-        (best_tri != u32::MAX).then_some((best, best_tri))
+        (best_tri != u32::MAX && best < t_max).then_some((best, best_tri))
     }
 
     /// Every crossing of segment a→b strictly between its endpoints,

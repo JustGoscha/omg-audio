@@ -42,8 +42,10 @@ pub trait V3Walker: Send {
     /// The level's mesh was replaced while it plays (walls moved:
     /// `Simulation::set_geometry`): walk `mesh` from the next job on,
     /// keeping what is costly to make (a GPU's device, its compiled
-    /// pipelines). False when this walker can't: the host makes a new one.
-    fn set_mesh(&mut self, _mesh: &Mesh) -> bool {
+    /// pipelines), with the tracer's edge set of it (made once, at the
+    /// change: `Tracer::geometry_changed`). False when this walker can't:
+    /// the host makes a new one.
+    fn set_mesh(&mut self, _mesh: &Mesh, _edges: &super::EdgeSet) -> bool {
         false
     }
 }

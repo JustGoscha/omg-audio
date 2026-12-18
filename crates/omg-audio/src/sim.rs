@@ -749,8 +749,11 @@ impl Simulation {
         let (mesh, grade) = geometry.build();
         self.mesh = mesh;
         self.grade = grade;
-        self.tracer.geometry_changed();
-        let kept = self.walker.as_mut().is_some_and(|w| w.set_mesh(&self.mesh));
+        self.tracer.geometry_changed(&self.mesh);
+        let kept = match (self.walker.as_mut(), self.tracer.edge_set()) {
+            (Some(w), Some(es)) => w.set_mesh(&self.mesh, es),
+            _ => false,
+        };
         if !kept {
             self.make_walker();
         }
