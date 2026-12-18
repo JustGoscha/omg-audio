@@ -609,6 +609,9 @@ pub struct OmgWorld {
     amb_clip: Option<(usize, bool)>,
     rain_clip: Option<(usize, bool)>,
     scratch: Vec<(f32, f32)>,
+    /// The level's meshes as read at the last rebuild (`MeshData`).
+    mesh_cache: HashMap<InstanceId, MeshData>,
+    mesh_pass: u64,
     head: (f32, f32, f32),
     /// Physics step 0's time on the engine's clock (NaN: not yet seen):
     /// step k was current at `steps_at + k·dt` (see `physics_time`).
@@ -643,7 +646,9 @@ impl OmgWorld {
     #[func]
     fn rebuild_geometry(&mut self) -> Dictionary<Variant, Variant> {
         let default = if self.default_material.is_empty() { None } else { Some(self.default_material.to_variant()) };
-        let mut c = Collector { g: Geometry::new(), default, mats: HashMap::new(), meshes: 0, boxes: 0 };
+        self.mesh_pass += 1;
+        let cache = std::mem::take(&mut self.mesh_cache);
+        let mut c = Collector { g: Geometry::new(), default, mats: HashMap::new(), meshes: 0, boxes: 0, cache, pass: self.mesh_pass };
         // OMG_DUMP_GEOMETRY=<path>: the geometry as handed to the engine,
         // to replay headless (`Geometry::load`)
         let dump = std::env::var("OMG_DUMP_GEOMETRY").ok();
@@ -664,6 +669,9 @@ impl OmgWorld {
         if let Some(root) = root {
             c.walk(root, None, false);
         }
+        let pass = c.pass;
+        c.cache.retain(|_, m| m.pass == pass);
+        self.mesh_cache = std::mem::take(&mut c.cache);
         let mut d = Dictionary::new();
         d.set("triangles", c.g.triangle_count() as i64);
         d.set("boxes", c.boxes as i64);
@@ -1420,6 +1428,71 @@ struct Collector {
     mats: HashMap<[u32; 7], MaterialId>,
     meshes: usize,
     boxes: usize,
+    /// The meshes' triangles as read at an earlier rebuild (`MeshData`).
+    cache: HashMap<InstanceId, MeshData>,
+    /// This rebuild's number: a cached mesh not met in it is dropped.
+    pass: u64,
+}
+
+/// A mesh's triangles in its own space, kept from one rebuild to the next.
+/// `surface_get_arrays` reads a mesh back from the GPU, and in a window
+/// that waits for the frame being drawn: the presentation's level (its
+/// city some hundred meshes) cost 55–112 ms of the main thread at every
+/// rebuild — 27 fps while its walls moved — against 1–2 ms headless.
+/// Read again when the mesh's bounds or its surfaces' sizes change (a
+/// primitive's bounds follow its parameters; an ArrayMesh's sizes its
+/// surfaces). A `BoxMesh` is never read: its box is its size.
+struct MeshData {
+    key: MeshKey,
+    /// Per surface: positions and triangle indices (None: not triangles).
+    surfaces: Vec<Option<(Vec<Vector3>, Vec<u32>)>>,
+    pass: u64,
+}
+
+#[derive(PartialEq)]
+struct MeshKey {
+    aabb: [f32; 6],
+    sizes: Vec<(i32, i32)>,
+}
+
+fn mesh_key(mesh: &Gd<Mesh>) -> MeshKey {
+    let a = mesh.get_aabb();
+    let sizes = match mesh.clone().try_cast::<godot::classes::ArrayMesh>() {
+        Ok(am) => (0..am.get_surface_count()).map(|s| (am.surface_get_array_len(s), am.surface_get_array_index_len(s))).collect(),
+        Err(_) => vec![(mesh.get_surface_count(), 0)],
+    };
+    MeshKey { aabb: [a.position.x, a.position.y, a.position.z, a.size.x, a.size.y, a.size.z], sizes }
+}
+
+/// Surface `s`'s positions and triangles, as Godot hands them out (the
+/// read back from the GPU `MeshData` spares).
+fn read_surface(mesh: &Gd<Mesh>, s: i32) -> Option<(Vec<Vector3>, Vec<u32>)> {
+    if let Ok(am) = mesh.clone().try_cast::<godot::classes::ArrayMesh>() {
+        if am.surface_get_primitive_type(s) != godot::classes::mesh::PrimitiveType::TRIANGLES {
+            return None;
+        }
+    }
+    let arrays = mesh.surface_get_arrays(s);
+    let Some(Ok(verts)) = arrays.get(0).map(|v| v.try_to::<PackedVector3Array>()) else { return None };
+    let pos = verts.as_slice().to_vec();
+    let idx: Vec<u32> = match arrays.get(12).and_then(|v| v.try_to::<PackedInt32Array>().ok()).filter(|i| !i.is_empty()) {
+        Some(ix) => ix.as_slice().iter().map(|&i| i as u32).filter(|&i| (i as usize) < pos.len()).collect(),
+        None => (0..pos.len() as u32).collect(),
+    };
+    let n = idx.len() / 3 * 3;
+    Some((pos, idx[..n].to_vec()))
+}
+
+/// A box mesh's twelve triangles, from its size (centred on its origin).
+fn box_surface(size: Vector3) -> (Vec<Vector3>, Vec<u32>) {
+    let h = size * 0.5;
+    let pos = (0..8)
+        .map(|i| Vector3::new(if i & 1 != 0 { h.x } else { -h.x }, if i & 2 != 0 { h.y } else { -h.y }, if i & 4 != 0 { h.z } else { -h.z }))
+        .collect();
+    // faces −x, +x, −y, +y, −z, +z as quads of corner numbers (bit 0 x, 1 y, 2 z)
+    let quads = [[0, 2, 6, 4], [1, 5, 7, 3], [0, 4, 5, 1], [2, 3, 7, 6], [0, 1, 3, 2], [4, 6, 7, 5]];
+    let idx = quads.iter().flat_map(|q| [q[0], q[1], q[2], q[0], q[2], q[3]]).collect();
+    (pos, idx)
 }
 
 impl Collector {
@@ -1494,25 +1567,27 @@ impl Collector {
             self.boxes += 1;
             return;
         }
-        for s in 0..mesh.get_surface_count() {
-            let v = tag.cloned().or_else(|| surface(s)).or_else(|| self.default.clone());
-            let Some(m) = v.as_ref().and_then(material_of) else { continue };
-            if let Ok(am) = mesh.clone().try_cast::<godot::classes::ArrayMesh>() {
-                if am.surface_get_primitive_type(s) != godot::classes::mesh::PrimitiveType::TRIANGLES {
-                    continue;
+        let data = match mesh.clone().try_cast::<godot::classes::BoxMesh>() {
+            Ok(bm) => MeshData { key: MeshKey { aabb: [0.0; 6], sizes: Vec::new() }, surfaces: vec![Some(box_surface(bm.get_size()))], pass: self.pass },
+            Err(_) => {
+                let key = mesh_key(mesh);
+                match self.cache.remove(&mesh.instance_id()).filter(|d| d.key == key) {
+                    Some(d) => d,
+                    None => MeshData { key, surfaces: (0..mesh.get_surface_count()).map(|s| read_surface(mesh, s)).collect(), pass: self.pass },
                 }
             }
-            let arrays = mesh.surface_get_arrays(s);
-            let Some(Ok(verts)) = arrays.get(0).map(|v| v.try_to::<PackedVector3Array>()) else { continue };
-            let pos: Vec<[f32; 3]> = verts.as_slice().iter().map(|v| eng(t * *v)).collect();
-            let idx: Vec<u32> = match arrays.get(12).and_then(|v| v.try_to::<PackedInt32Array>().ok()).filter(|i| !i.is_empty()) {
-                Some(ix) => ix.as_slice().iter().map(|&i| i as u32).filter(|&i| (i as usize) < pos.len()).collect(),
-                None => (0..pos.len() as u32).collect(),
-            };
-            let n = idx.len() / 3 * 3;
+        };
+        for (s, surf) in data.surfaces.iter().enumerate() {
+            let Some((local, idx)) = surf else { continue };
+            let v = tag.cloned().or_else(|| surface(s as i32)).or_else(|| self.default.clone());
+            let Some(m) = v.as_ref().and_then(material_of) else { continue };
+            let pos: Vec<[f32; 3]> = local.iter().map(|v| eng(t * *v)).collect();
             let id = self.material(m);
-            self.g.add_mesh(&pos, &idx[..n], id);
+            self.g.add_mesh(&pos, idx, id);
             self.meshes += 1;
+        }
+        if !data.key.sizes.is_empty() {
+            self.cache.insert(mesh.instance_id(), MeshData { pass: self.pass, ..data });
         }
     }
 }
