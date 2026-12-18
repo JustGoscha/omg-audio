@@ -37,6 +37,17 @@ threaded engine on the GPU) the same switch's first clap is within 1 dB:
 something in the host — its quality governor, the mixer's budget, when
 the dead room's first kernel is built — is not in the headless test yet.
 
+### A one-second freeze while walls move on the GPU (Dec 18)
+In a window (the presentation's `--perf` tour: walls rebuilt every frame
+for ~4 s a scene), one frame of 1009–1014 ms in a run, during a
+transition: 3 of 3 runs before cb37633, 1 of 3 after (its message says
+the freeze was fixed by giving a GPU job its own mesh — it wasn't, or
+not only), 0 of 2 with the walk on the CPU. The game's scripts take 3 ms
+of that frame and physics none: the second goes to drawing it, i.e. the
+frame waits on the GPU. Always ~1.01 s, never longer — a timeout's
+length (macOS stops a command buffer that holds the GPU from the screen
+for long?), not a walk's. No wgpu error is logged. Not caught yet.
+
 ### Godot smoke test: the club through its closed door varies (Dec 18)
 `demo/godot/test.gd` step 4 (the club's music from inside, then outside
 its closed inner door, 0.7 s after moving): outside is 0.002–0.03 of
